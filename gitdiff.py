@@ -351,6 +351,7 @@ class GitDiffApp(App):
         self._sig = None
         self._shown_path = None
         self._selected = None
+        self.title = "gitdiff"
         self._files = []
         self.query_one("#files", ListView).clear()
         self.query_one("#tree", Tree).clear()
@@ -409,6 +410,7 @@ class GitDiffApp(App):
             lv.clear()
             tree.clear()
             self._shown_path = None
+            self.title = "gitdiff"
             self._message("No changes.")
             return
         if not self.tree_view:
@@ -476,6 +478,7 @@ class GitDiffApp(App):
         if not isinstance(item, (FileItem, Change)) or not self.current:
             return
         self._selected = item.path
+        self.title = str(self.current / item.path)
         out = self.query_one("#diff", Static)
         try:
             if item.x == "?" and item.y == "?":
