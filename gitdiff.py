@@ -2,7 +2,8 @@
 
 Usage: python gitdiff.py [repo_path ...]
 Auto-refreshes every 2 s. Repos are saved in ~/.gitdiff-tui.json.
-Keys: a add repo, x remove current repo, r refresh, s staged/unstaged, q quit.
+Keys: a add repo, x remove current repo, r refresh, s staged/unstaged,
+t cycle view (changed list, changed tree, all files), q quit.
 Mouse: click a repo or a file.
 """
 import hashlib
@@ -14,15 +15,17 @@ import sys
 from pathlib import Path
 from typing import NamedTuple
 
+from rich.console import Group
 from rich.syntax import Syntax
 from rich.text import Text
 from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.widgets import Footer, Header, Input, Label, ListItem, ListView, Static, Tree
+from textual.widgets import DirectoryTree, Footer, Header, Input, Label, ListItem, ListView, Static, Tree
 
 POLL_SECONDS = 2
+MAX_PREVIEW_BYTES = 200_000
 CONFIG = Path(os.environ.get("GITDIFF_CONFIG") or Path.home() / ".gitdiff-tui.json")
 STATUS_STYLE = {"M": "yellow", "A": "green", "D": "red", "R": "cyan", "?": "magenta", "U": "bold red"}
 
@@ -157,6 +160,44 @@ def walk_collapsed(node, out: set) -> None:
             walk_collapsed(child, out)
 
 
+def read_preview(path: Path) -> tuple[str | None, str]:
+    """Return (text, note). text is None for binary files."""
+    size = path.stat().st_size
+    with open(path, "rb") as f:
+        data = f.read(MAX_PREVIEW_BYTES)
+    if b"\0" in data[:8192]:
+        return None, f"Binary file ({size} bytes)"
+    note = f"Showing first {MAX_PREVIEW_BYTES} of {size} bytes" if size > MAX_PREVIEW_BYTES else ""
+    return data.decode("utf-8", errors="replace"), note
+
+
+class FsTree(DirectoryTree):
+    """All files of the repo folder (lazy loaded). Changed files and their folders are colored."""
+
+    def __init__(self, path, **kw) -> None:
+        super().__init__(path, **kw)
+        self.status: dict[str, Change] = {}
+        self.dirs: set[str] = set()
+
+    def filter_paths(self, paths):
+        return [p for p in paths if p.name != ".git"]
+
+    def render_label(self, node, base_style, style):
+        text = super().render_label(node, base_style, style)
+        entry = node.data
+        if entry is not None:
+            try:
+                rel = entry.path.relative_to(self.path).as_posix()
+            except ValueError:
+                return text
+            ch = self.status.get(rel)
+            if ch:
+                text.stylize(STATUS_STYLE.get(ch.y if ch.y != " " else ch.x, "white"))
+            elif rel in self.dirs:
+                text.stylize("yellow")
+        return text
+
+
 class PathInput(Input):
     """Input with Tab folder completion, like a shell."""
 
@@ -224,6 +265,7 @@ class GitDiffApp(App):
     #files-scroll { height: 1fr; }
     #files { height: auto; }
     #tree { display: none; height: auto; background: transparent; }
+    #fs { display: none; height: auto; background: transparent; }
     #diff-pane { width: 1fr; height: 100%; padding: 0 1; }
     ListItem { padding: 0 1; }
     """
@@ -233,7 +275,7 @@ class GitDiffApp(App):
         ("x", "remove_repo", "Remove repo"),
         ("r", "refresh", "Refresh"),
         ("s", "toggle_staged", "Staged/Unstaged"),
-        ("t", "toggle_tree", "Tree/List"),
+        ("t", "toggle_tree", "View"),
         ("escape", "focus_files", "Back"),
     ]
 
@@ -258,7 +300,7 @@ class GitDiffApp(App):
             self.current = self.repos[0]
         self.staged = False
         self.hint_for: str | None = None
-        self.tree_view = False
+        self.mode = "list"  # list | changes | files
         self._files: list[tuple[str, str, str]] = []
         self._selected: str | None = None
         self._sig: str | None = None
@@ -277,6 +319,7 @@ class GitDiffApp(App):
                 with VerticalScroll(id="files-scroll"):
                     yield ListView(id="files")
                     yield Tree("changes", id="tree")
+                    yield FsTree(self.current or Path("."), id="fs")
             with VerticalScroll(id="diff-pane"):
                 yield Static("", id="diff")
         yield Footer()
@@ -286,6 +329,7 @@ class GitDiffApp(App):
         tree = self.query_one("#tree", Tree)
         tree.show_root = False
         tree.guide_depth = 3
+        self.query_one("#fs", FsTree).guide_depth = 3
         repos_lv = self.query_one("#repos", ListView)
         for r in self.repos:
             repos_lv.append(RepoItem(r))
@@ -309,7 +353,7 @@ class GitDiffApp(App):
         self.query_one("#add", Input).focus()
 
     def action_focus_files(self) -> None:
-        self.query_one("#tree" if self.tree_view else "#files").focus()
+        self.query_one({"list": "#files", "changes": "#tree", "files": "#fs"}[self.mode]).focus()
 
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.value != self.hint_for:  # user typed: candidates are stale
@@ -403,9 +447,19 @@ class GitDiffApp(App):
     def _render_files(self) -> None:
         lv = self.query_one("#files", ListView)
         tree = self.query_one("#tree", Tree)
-        lv.display = not self.tree_view
-        tree.display = self.tree_view
+        fs = self.query_one("#fs", FsTree)
+        lv.display = self.mode == "list"
+        tree.display = self.mode == "changes"
+        fs.display = self.mode == "files"
         files, sel = self._files, self._selected
+        fs.status = {f[2]: Change(*f) for f in files}
+        fs.dirs = {"/".join(f[2].split("/")[:i]) for f in files for i in range(1, len(f[2].split("/")))}
+        if self.mode == "files":
+            if fs.path != self.current:
+                fs.path = self.current
+            else:
+                fs.reload()
+            return
         if not files:
             lv.clear()
             tree.clear()
@@ -413,7 +467,7 @@ class GitDiffApp(App):
             self.title = "gitdiff"
             self._message("No changes.")
             return
-        if not self.tree_view:
+        if self.mode == "list":
             lv.clear()
             for x, y, path in files:
                 lv.append(FileItem(x, y, path))
@@ -447,17 +501,56 @@ class GitDiffApp(App):
         self._show(next((Change(*f) for f in self._files if f[2] == self._selected), None))
 
     def action_toggle_tree(self) -> None:
-        self.tree_view = not self.tree_view
+        self.mode = {"list": "changes", "changes": "files", "files": "list"}[self.mode]
+        self.sub_title = f"{self.current or ''}  [{self.mode}]"
         self._render_files()
         self.action_focus_files()
 
     def on_tree_node_highlighted(self, event: Tree.NodeHighlighted) -> None:
-        if isinstance(event.node.data, Change):
-            self._show(event.node.data)
+        self._tree_pick(event.node)
 
     def on_tree_node_selected(self, event: Tree.NodeSelected) -> None:
-        if isinstance(event.node.data, Change):
-            self._show(event.node.data)
+        self._tree_pick(event.node)
+
+    def _tree_pick(self, node) -> None:
+        if isinstance(node.tree, FsTree):
+            entry = node.data
+            if entry is not None and entry.path.is_file():
+                self._show_path(entry.path)
+        elif isinstance(node.data, Change):
+            self._show(node.data)
+
+    def _show_path(self, path: Path) -> None:
+        """Full-tree click: diff for changed files, highlighted content for the rest."""
+        rel = path.relative_to(self.current).as_posix()
+        change = next((Change(*f) for f in self._files if f[2] == rel), None)
+        if change:
+            self._show(change)
+            return
+        self._selected = rel
+        self.title = str(path)
+        try:
+            text, note = read_preview(path)
+        except OSError as e:
+            self._message(str(e), "red")
+            return
+        if text is None:
+            self._message(note)
+            return
+        code = Syntax(text, Syntax.guess_lexer(path.name, text), line_numbers=True,
+                      theme="ansi_dark", word_wrap=False, background_color="default")
+        self._render(Group(Text(note, style="dim"), code) if note else code, rel)
+
+    def _render(self, renderable, key: str) -> None:
+        pane = self.query_one("#diff-pane")
+        same = key == self._shown_path
+        y = pane.scroll_y
+        self._shown_path = key
+        self.query_one("#diff", Static).update(renderable)
+        if same:
+            self.call_after_refresh(pane.scroll_to, y=y, animate=False)
+        else:
+            pane.scroll_home(animate=False)
 
     def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
         self._on_pick(event.list_view, event.item)
@@ -479,7 +572,6 @@ class GitDiffApp(App):
             return
         self._selected = item.path
         self.title = str(self.current / item.path)
-        out = self.query_one("#diff", Static)
         try:
             if item.x == "?" and item.y == "?":
                 body = (self.current / item.path).read_text(encoding="utf-8", errors="replace")
@@ -498,15 +590,10 @@ class GitDiffApp(App):
             which = "staged" if self.staged else "unstaged"
             self._message(f"No {which} diff for {item.path}. Press s to toggle.")
             return
-        pane = self.query_one("#diff-pane")
-        same = item.path == self._shown_path
-        y = pane.scroll_y
-        self._shown_path = item.path
-        out.update(Syntax(diff, "diff", theme="ansi_dark", word_wrap=False, background_color="default"))
-        if same:
-            self.call_after_refresh(pane.scroll_to, y=y, animate=False)
-        else:
-            pane.scroll_home(animate=False)
+        self._render(
+            Syntax(diff, "diff", theme="ansi_dark", word_wrap=False, background_color="default"),
+            item.path,
+        )
 
 
 def main() -> None:
